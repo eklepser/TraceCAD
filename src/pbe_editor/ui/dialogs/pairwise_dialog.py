@@ -3,6 +3,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QComboBox,
+    QSpinBox,
     QDoubleSpinBox,
     QPushButton,
     QFormLayout,
@@ -117,6 +118,12 @@ class PairwiseDialog(HeaderlessDialog):
         )
         form_algo.addRow("Директивный элемент:", self.cb_directive)
 
+        self.sb_threads = QSpinBox()
+        self.sb_threads.setRange(1, 16)
+        self.sb_threads.setValue(1)
+        self.sb_threads.setStyleSheet(Styles.INPUT_BG)
+        form_algo.addRow("Использовать потоков:", self.sb_threads)
+
         self.cb_opt_mode = _styled_combo(
             [
                 ("Без оптимизации", OptimizationMode.NONE),
@@ -153,6 +160,7 @@ class PairwiseDialog(HeaderlessDialog):
         self.sb_A.setValue(p.A)
         self.sb_B.setValue(p.B)
         self.sb_C.setValue(p.C)
+        self.sb_threads.setValue(max(1, int(getattr(p, "threads", 1))))
 
         idx = self.cb_version.findData(p.algo_version)
         if idx >= 0:
@@ -179,4 +187,5 @@ class PairwiseDialog(HeaderlessDialog):
             metric=self.cb_metric.currentData(),
             directive_mode=self.cb_directive.currentData(),
             optimization_mode=self.cb_opt_mode.currentData(),
+            threads=self.sb_threads.value(),
         )

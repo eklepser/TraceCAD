@@ -177,6 +177,10 @@ class PairwiseResultDialog(HeaderlessDialog):
         total_time_lbl.setStyleSheet("color: #a9b7c6;")
         layout.addWidget(total_time_lbl)
 
+        threads_lbl = QLabel("Использовано потоков: <b>{0}</b>".format(result.threads_used))
+        threads_lbl.setStyleSheet("color: #a9b7c6;")
+        layout.addWidget(threads_lbl)
+
         btns = QHBoxLayout()
         btns.addStretch()
 

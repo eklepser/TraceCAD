@@ -34,6 +34,7 @@ class PairwiseParams:
     metric: Metric = Metric.EUCLIDEAN
     directive_mode: PairwiseDirectiveMode = PairwiseDirectiveMode.NONE
     optimization_mode: OptimizationMode = OptimizationMode.D_C2
+    threads: int = 1
 
 
 @dataclass
@@ -52,6 +53,7 @@ class PairwiseResult:
     pair_time_seconds: float = 0.0
     opt_time_seconds: float = 0.0
     shifted_count: int = 0
+    threads_used: int = 1
 
 
 class PairwisePlacer:
@@ -75,6 +77,7 @@ class PairwisePlacer:
         self.center_offsets = [m['center_offset'] for m in snapshot.modules]
         self.positions = {}
         self.shifted_count = 0
+        self.threads_used = max(1, int(getattr(params, "threads", 1)))
 
         self.c = algo.calc_connectivity_matrix(snapshot)
 
@@ -203,7 +206,7 @@ class PairwisePlacer:
 
         active_slots = sorted(used_slots)
         if len(slot_centers) > self.n:
-            extra_limit = min(len(slot_centers), self.n + max(4, self.n // 2))
+            extra_limit = min(len(slot_centers), self.n + max(8, self.n))
             remaining = [s for s in range(len(slot_centers)) if s not in used_slots]
             active_slots.extend(remaining[: max(0, extra_limit - len(active_slots))])
 
@@ -235,28 +238,40 @@ class PairwisePlacer:
         self.positions = placed
 
     def _find_nearest_free(self, i, target_x, target_y, placed):
-        g = max(0.25, self.p.C / 2.0)
+        g = max(0.25, self.p.C)
         ix_lo = math.ceil((self.inner_rect[0] - self.bboxes[i][0]) / g - 1e-9)
-        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / g + 1e-9)
+        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / g - 1e-9)
         iy_lo = math.ceil((self.inner_rect[1] - self.bboxes[i][1]) / g - 1e-9)
-        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / g + 1e-9)
+        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / g - 1e-9)
 
-        best_pos = None
-        best_dist = float('inf')
-        for ix in range(ix_lo, ix_hi + 1):
-            gx = ix * g
-            for iy in range(iy_lo, iy_hi + 1):
-                gy = iy * g
-                box = self._get_box(i, gx, gy)
-                if self._within_board(box) and not self._collides_with(box, placed):
-                    d = math.hypot(gx - target_x, gy - target_y)
-                    if d < best_dist:
-                        best_dist = d
-                        best_pos = (gx, gy)
-        if best_pos is None:
-            ref = self.snap.modules[i]['reference']
-            raise RuntimeError(f"Не удалось разместить корпус {ref} без пересечений с заданным зазором B.")
-        return best_pos
+        cx = max(ix_lo, min(ix_hi, round(target_x / g)))
+        cy = max(iy_lo, min(iy_hi, round(target_y / g)))
+        max_r = max(ix_hi - ix_lo, iy_hi - iy_lo) + 1
+
+        for r in range(max_r + 1):
+            best_pos = None
+            best_dist = float('inf')
+            for dx in range(-r, r + 1):
+                ix = cx + dx
+                if ix < ix_lo or ix > ix_hi:
+                    continue
+                dy_vals = range(-r, r + 1) if abs(dx) == r else (-r, r)
+                for dy in dy_vals:
+                    iy = cy + dy
+                    if iy < iy_lo or iy > iy_hi:
+                        continue
+                    gx, gy = ix * g, iy * g
+                    box = self._get_box(i, gx, gy)
+                    if self._within_board(box) and not self._collides_with(box, placed):
+                        d = math.hypot(gx - target_x, gy - target_y)
+                        if d < best_dist:
+                            best_dist = d
+                            best_pos = (gx, gy)
+            if best_pos is not None:
+                return best_pos
+
+        ref = self.snap.modules[i]['reference']
+        raise RuntimeError(f"Не удалось разместить корпус {ref} без пересечений с заданным зазором B.")
 
     def _get_pad_abs(self, i, pad_num):
         mod = self.snap.modules[i]
@@ -319,7 +334,7 @@ class PairwisePlacer:
                     mod_nets[m_idx].append(code)
 
         directions = ((d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d))
-        for _ in range(500):
+        for _ in range(100):
             improved = False
             for i in range(self.n):
                 if fixed_elem is not None and i == fixed_elem:
@@ -364,7 +379,7 @@ class PairwisePlacer:
         if self.n == 0:
             return PairwiseResult(
                 {}, 0.0, 0, 0, 0.0, 0.0, "",
-                board_width, board_length, 0.0, 0.0, 0.0, 0.0, 0,
+                board_width, board_length, 0.0, 0.0, 0.0, 0.0, 0, 1,
             )
 
         pair_start = time.perf_counter()
@@ -374,13 +389,14 @@ class PairwisePlacer:
         slot_centers, assignment = self._build_regular_slots(raw_pos, fixed_elem)
 
         metric_name = "manhattan" if self.p.metric == Metric.MANHATTAN else "euclidean"
+        threads = self.threads_used
         if self.p.algo_version == PairwiseAlgoVersion.VERSION_1:
             final_assignment = algo.solve_version_1(
-                self.c, slot_centers, assignment, fixed_elem, metric_name
+                self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
             )
         else:
             final_assignment = algo.solve_version_2(
-                self.c, slot_centers, assignment, fixed_elem, metric_name
+                self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
             )
 
         self._apply_assignment(slot_centers, final_assignment, fixed_elem, raw_pos)
@@ -420,6 +436,7 @@ class PairwisePlacer:
             pair_duration,
             opt_duration,
             self.shifted_count,
+            self.threads_used,
         )
 
 
