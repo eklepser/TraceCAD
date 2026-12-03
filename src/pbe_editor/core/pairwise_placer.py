@@ -17,6 +17,7 @@ from pbe_editor.core.autoplacer import (
 class PairwiseAlgoVersion(Enum):
     VERSION_1 = "version_1"
     VERSION_2 = "version_2"
+    VERSION_2_LEGACY = "version_2_legacy"
 
 
 class PairwiseDirectiveMode(Enum):
@@ -148,6 +149,24 @@ class PairwisePlacer:
         self.shifted_count = shifted
         return raw_pos
 
+    def _resolve_initial_grid_positions(self, raw_pos, fixed_elem):
+        placed = {}
+        order = list(range(self.n))
+        if fixed_elem is not None:
+            order.remove(fixed_elem)
+            order.insert(0, fixed_elem)
+
+        for i in order:
+            tx, ty = raw_pos[i]
+            snapped = self._snap_near(i, tx, ty)
+            cand = snapped if snapped is not None else (tx, ty)
+            box = self._get_box(i, *cand)
+            if self._within_board(box) and not self._collides_with(box, placed):
+                placed[i] = cand
+            else:
+                placed[i] = self._find_nearest_free(i, tx, ty, placed)
+        return placed
+
     def _build_regular_slots(self, raw_pos, fixed_elem):
         max_w = max((b[2] - b[0]) for b in self.bboxes)
         max_h = max((b[3] - b[1]) for b in self.bboxes)
@@ -240,9 +259,9 @@ class PairwisePlacer:
     def _find_nearest_free(self, i, target_x, target_y, placed):
         g = max(0.25, self.p.C)
         ix_lo = math.ceil((self.inner_rect[0] - self.bboxes[i][0]) / g - 1e-9)
-        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / g - 1e-9)
+        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / g + 1e-9)
         iy_lo = math.ceil((self.inner_rect[1] - self.bboxes[i][1]) / g - 1e-9)
-        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / g - 1e-9)
+        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / g + 1e-9)
 
         cx = max(ix_lo, min(ix_hi, round(target_x / g)))
         cy = max(iy_lo, min(iy_hi, round(target_y / g)))
@@ -386,20 +405,44 @@ class PairwisePlacer:
 
         raw_pos = self._prepare_initial_positions()
         fixed_elem = algo.pick_directive_element(self.bboxes, self.c, self.p.directive_mode.value)
-        slot_centers, assignment = self._build_regular_slots(raw_pos, fixed_elem)
 
         metric_name = "manhattan" if self.p.metric == Metric.MANHATTAN else "euclidean"
         threads = self.threads_used
-        if self.p.algo_version == PairwiseAlgoVersion.VERSION_1:
-            final_assignment = algo.solve_version_1(
-                self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
+
+        if self.p.algo_version == PairwiseAlgoVersion.VERSION_2:
+            init_pos = self._resolve_initial_grid_positions(raw_pos, fixed_elem)
+            net_pins = self._get_net_pins()
+            active_nets = {
+                code: [(m_idx, pad_num) for _, pad_num, m_idx in pins]
+                for code, pins in net_pins.items()
+                if len(pins) >= 2
+            }
+            pads_by_mod = [dict(mod['pads']) for mod in self.snap.modules]
+            self.positions = algo.solve_version_2_grid(
+                self.c,
+                init_pos,
+                self.inner_rect,
+                self.bboxes,
+                self.center_offsets,
+                self.p.B,
+                self.p.C,
+                fixed_elem,
+                metric_name,
+                active_nets,
+                pads_by_mod,
+                threads=threads,
             )
         else:
-            final_assignment = algo.solve_version_2(
-                self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
-            )
-
-        self._apply_assignment(slot_centers, final_assignment, fixed_elem, raw_pos)
+            slot_centers, assignment = self._build_regular_slots(raw_pos, fixed_elem)
+            if self.p.algo_version == PairwiseAlgoVersion.VERSION_1:
+                final_assignment = algo.solve_version_1(
+                    self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
+                )
+            else:
+                final_assignment = algo.solve_version_2_legacy(
+                    self.c, slot_centers, assignment, fixed_elem, metric_name, threads=threads
+                )
+            self._apply_assignment(slot_centers, final_assignment, fixed_elem, raw_pos)
 
         pair_duration = time.perf_counter() - pair_start
 
