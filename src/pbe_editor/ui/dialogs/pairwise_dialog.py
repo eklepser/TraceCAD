@@ -95,9 +95,10 @@ class PairwiseDialog(HeaderlessDialog):
 
         self.cb_version = _styled_combo(
             [
-                ("Реализация 1", PairwiseAlgoVersion.VERSION_1),
-                ("Реализация 2 классическая", PairwiseAlgoVersion.VERSION_2_LEGACY),
-                ("Реализация 2 обновленная", PairwiseAlgoVersion.VERSION_2),
+                ("Матричный классический", PairwiseAlgoVersion.MATRIX_CLASSIC),
+                ("Матричный обновленный", PairwiseAlgoVersion.MATRIX_UPDATED),
+                ("Упорядоченный классический", PairwiseAlgoVersion.ORDERED_CLASSIC),
+                ("Упорядоченный обновленный", PairwiseAlgoVersion.ORDERED_UPDATED),
             ]
         )
         form_algo.addRow("Реализация алгоритма:", self.cb_version)

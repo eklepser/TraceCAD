@@ -2,20 +2,7 @@ import math
 from multiprocessing import Pool
 
 
-_W_C = None
-_W_D = None
-_W_N = 0
-_W_M = 0
-
 _GRID_STATE = None
-
-
-def _init_worker(c, d_mat):
-    global _W_C, _W_D, _W_N, _W_M
-    _W_C = c
-    _W_D = d_mat
-    _W_N = len(c)
-    _W_M = len(d_mat)
 
 
 def _init_grid_worker(state):
@@ -54,317 +41,6 @@ def pick_directive_element(bboxes, c, mode):
             key=lambda i: ((bboxes[i][2] - bboxes[i][0]) * (bboxes[i][3] - bboxes[i][1]), -i),
         )
     return max(range(n), key=lambda i: (sum(c[i]), -i))
-
-
-def distance(p1, p2, metric_name):
-    dx = abs(p1[0] - p2[0])
-    dy = abs(p1[1] - p2[1])
-    if metric_name == "manhattan":
-        return dx + dy
-    return math.hypot(dx, dy)
-
-
-def _node_distances(nodes, metric_name):
-    m = len(nodes)
-    d = [[0.0] * m for _ in range(m)]
-    for i in range(m):
-        xi, yi = nodes[i]
-        di = d[i]
-        for j in range(i + 1, m):
-            xj, yj = nodes[j]
-            dx = abs(xi - xj)
-            dy = abs(yi - yj)
-            dist = (dx + dy) if metric_name == "manhattan" else math.hypot(dx, dy)
-            di[j] = dist
-            d[j][i] = dist
-    return d
-
-
-def _v1_p_rows_task(args):
-    start_row, end_row, r = args
-    d_mat = _W_D
-    m = _W_M
-    res = []
-    for i in range(start_row, end_row):
-        ri = r[i]
-        pi = [0.0] * m
-        for j in range(m):
-            dj = d_mat[j]
-            s = 0.0
-            for k in range(m):
-                s += ri[k] * dj[k]
-            pi[j] = s
-        res.append((i, pi))
-    return res
-
-
-def _v1_dl_rows_task(args):
-    start_row, end_row, assignment, fixed_elem, r, p = args
-    d_mat = _W_D
-    m = _W_M
-    out = []
-    for i in range(start_row, end_row):
-        if fixed_elem is not None and assignment[i] == fixed_elem:
-            continue
-        ri = r[i]
-        di = d_mat[i]
-        pi = p[i]
-        pii = pi[i]
-        for j in range(i + 1, m):
-            if fixed_elem is not None and assignment[j] == fixed_elem:
-                continue
-            if assignment[i] < 0 and assignment[j] < 0:
-                continue
-            q_ij = (pi[j] - pii) + (p[j][i] - p[j][j])
-            dl_ij = 2.0 * ri[j] * di[j] + q_ij
-            if dl_ij < -1e-9:
-                out.append((dl_ij, i, j))
-    return out
-
-
-def _compute_p_matrix(r, d_mat, pool, threads):
-    m = len(r)
-    p = [[0.0] * m for _ in range(m)]
-    if pool is not None:
-        step = max(1, (m + threads - 1) // threads)
-        tasks = [(s, min(m, s + step), r) for s in range(0, m, step)]
-        for part in pool.map(_v1_p_rows_task, tasks, chunksize=1):
-            for i, row_vals in part:
-                p[i] = row_vals
-        return p
-
-    for i in range(m):
-        ri = r[i]
-        pi = p[i]
-        for j in range(m):
-            dj = d_mat[j]
-            s = 0.0
-            for k in range(m):
-                s += ri[k] * dj[k]
-            pi[j] = s
-    return p
-
-
-def _v2_legacy_eval_elem_range(start_idx, end_idx, order, fixed_elem, elem_to_node, assignment, free_nodes, c, d_mat):
-    n = len(c)
-    moves = []
-    for idx_k in range(start_idx, end_idx):
-        ei = order[idx_k]
-        if fixed_elem is not None and ei == fixed_elem:
-            continue
-        h = elem_to_node[ei]
-        if h < 0:
-            continue
-
-        cei = c[ei]
-        dh = d_mat[h]
-        best_df = 0.0
-        best_target = -1
-
-        for idx_m in range(idx_k + 1, n):
-            ej = order[idx_m]
-            if fixed_elem is not None and ej == fixed_elem:
-                continue
-            k = elem_to_node[ej]
-            if k < 0:
-                continue
-            cej = c[ej]
-            dk = d_mat[k]
-            df = 0.0
-            for s in range(n):
-                if s == ei or s == ej:
-                    continue
-                ps = elem_to_node[s]
-                if ps >= 0:
-                    df += (cei[s] - cej[s]) * (dh[ps] - dk[ps])
-            if df > best_df + 1e-9:
-                best_df = df
-                best_target = k
-
-        for u in free_nodes:
-            du = d_mat[u]
-            df = 0.0
-            for s in range(n):
-                if s == ei:
-                    continue
-                ps = elem_to_node[s]
-                if ps >= 0:
-                    df += cei[s] * (dh[ps] - du[ps])
-            if df > best_df + 1e-9:
-                best_df = df
-                best_target = u
-
-        if best_target != -1:
-            moves.append((-best_df, h, best_target, ei, assignment[best_target]))
-
-    return moves
-
-
-def _v2_legacy_worker_task(args):
-    start_idx, end_idx, order, fixed_elem, elem_to_node, assignment, free_nodes = args
-    return _v2_legacy_eval_elem_range(
-        start_idx, end_idx, order, fixed_elem, elem_to_node, assignment, free_nodes, _W_C, _W_D
-    )
-
-
-def solve_version_1(c, nodes, assignment, fixed_elem, metric_name, max_iters=200, threads=1):
-    m = len(nodes)
-    d_mat = _node_distances(nodes, metric_name)
-
-    r = [[0.0] * m for _ in range(m)]
-    for u in range(m):
-        eu = assignment[u]
-        if eu < 0:
-            continue
-        for v in range(u + 1, m):
-            ev = assignment[v]
-            if ev < 0:
-                continue
-            val = c[eu][ev]
-            r[u][v] = val
-            r[v][u] = val
-
-    pool = None
-    if threads > 1 and m >= 40:
-        try:
-            pool = Pool(processes=threads, initializer=_init_worker, initargs=(c, d_mat))
-        except Exception:
-            pool = None
-
-    try:
-        p = _compute_p_matrix(r, d_mat, pool, threads)
-
-        for _ in range(max_iters):
-            candidates = []
-            if pool is not None:
-                step = max(1, (m + threads - 1) // threads)
-                tasks = [
-                    (s, min(m, s + step), assignment, fixed_elem, r, p)
-                    for s in range(0, m, step)
-                ]
-                try:
-                    for part in pool.map(_v1_dl_rows_task, tasks, chunksize=1):
-                        candidates.extend(part)
-                except Exception:
-                    _init_worker(c, d_mat)
-                    candidates = _v1_dl_rows_task((0, m, assignment, fixed_elem, r, p))
-            else:
-                _init_worker(c, d_mat)
-                candidates = _v1_dl_rows_task((0, m, assignment, fixed_elem, r, p))
-
-            if not candidates:
-                break
-
-            candidates.sort(key=lambda x: (x[0], x[1], x[2]))
-
-            selected = []
-            used_nodes = set()
-            for dl_ij, i, j in candidates:
-                if i in used_nodes or j in used_nodes:
-                    continue
-                if any(r[i][u] > 0 or r[i][v] > 0 or r[j][u] > 0 or r[j][v] > 0 for u, v in selected):
-                    continue
-                selected.append((i, j))
-                used_nodes.add(i)
-                used_nodes.add(j)
-
-            if not selected:
-                break
-
-            for i, j in selected:
-                assignment[i], assignment[j] = assignment[j], assignment[i]
-                for k in range(m):
-                    r[i][k], r[j][k] = r[j][k], r[i][k]
-                for k in range(m):
-                    r[k][i], r[k][j] = r[k][j], r[k][i]
-
-            p = _compute_p_matrix(r, d_mat, pool, threads)
-    finally:
-        if pool is not None:
-            pool.terminate()
-            pool.join()
-
-    return assignment
-
-
-def solve_version_2_legacy(c, nodes, assignment, fixed_elem, metric_name, max_iters=200, threads=1):
-    n = len(c)
-    m = len(nodes)
-    d_mat = _node_distances(nodes, metric_name)
-
-    elem_to_node = [-1] * n
-    for u, e in enumerate(assignment):
-        if e >= 0:
-            elem_to_node[e] = u
-
-    order = sorted(range(n), key=lambda e: (-sum(c[e]), e))
-
-    pool = None
-    if threads > 1 and n >= 40:
-        try:
-            pool = Pool(processes=threads, initializer=_init_worker, initargs=(c, d_mat))
-        except Exception:
-            pool = None
-
-    try:
-        for _ in range(max_iters):
-            free_nodes = [u for u in range(m) if assignment[u] < 0]
-            moves = []
-
-            if pool is not None:
-                step = max(1, (n + threads - 1) // threads)
-                tasks = [
-                    (s, min(n, s + step), order, fixed_elem, elem_to_node, assignment, free_nodes)
-                    for s in range(0, n, step)
-                ]
-                try:
-                    for part in pool.map(_v2_legacy_worker_task, tasks, chunksize=1):
-                        moves.extend(part)
-                except Exception:
-                    moves = _v2_legacy_eval_elem_range(
-                        0, n, order, fixed_elem, elem_to_node, assignment, free_nodes, c, d_mat
-                    )
-            else:
-                moves = _v2_legacy_eval_elem_range(
-                    0, n, order, fixed_elem, elem_to_node, assignment, free_nodes, c, d_mat
-                )
-
-            if not moves:
-                break
-
-            moves.sort(key=lambda x: (x[0], x[1], x[2]))
-
-            used_nodes = set()
-            used_elems = set()
-            applied = 0
-            for _neg_gain, h, k, ei, ej in moves:
-                if h in used_nodes or k in used_nodes:
-                    continue
-                if ei in used_elems or (ej >= 0 and ej in used_elems):
-                    continue
-                assignment[h] = ej
-                assignment[k] = ei
-                elem_to_node[ei] = k
-                if ej >= 0:
-                    elem_to_node[ej] = h
-                used_nodes.add(h)
-                used_nodes.add(k)
-                used_elems.add(ei)
-                if ej >= 0:
-                    used_elems.add(ej)
-                applied += 1
-
-            if applied == 0:
-                break
-    finally:
-        if pool is not None:
-            pool.terminate()
-            pool.join()
-
-    return assignment
-
-
-solve_version_2 = solve_version_2_legacy
 
 
 def _mst_wire(points, is_manhattan):
@@ -427,7 +103,305 @@ def _collides_any(gx, gy, lb, positions, bboxes, B, ex1, ex2=-1):
     return False
 
 
-def _eval_grid_element(i, positions, state):
+def _boxes_overlap(xi, yi, lbi, xj, yj, lbj, B):
+    return (
+        xi + lbi[0] < xj + lbj[2] + B - 1e-9
+        and xi + lbi[2] > xj + lbj[0] - B + 1e-9
+        and yi + lbi[1] < yj + lbj[3] + B - 1e-9
+        and yi + lbi[3] > yj + lbj[1] - B + 1e-9
+    )
+
+
+def _can_swap_centers(i, j, positions, bboxes, center_offsets, inner_rect, B):
+    lb_i = bboxes[i]
+    lb_j = bboxes[j]
+    ox_i, oy_i = center_offsets[i]
+    ox_j, oy_j = center_offsets[j]
+    cur_xi, cur_yi = positions[i]
+    cur_xj, cur_yj = positions[j]
+
+    new_xi = cur_xj + ox_j - ox_i
+    new_yi = cur_yj + oy_j - oy_i
+    new_xj = cur_xi + ox_i - ox_j
+    new_yj = cur_yi + oy_i - oy_j
+
+    if not _within_inner(new_xi, new_yi, lb_i, inner_rect):
+        return None
+    if not _within_inner(new_xj, new_yj, lb_j, inner_rect):
+        return None
+    if _boxes_overlap(new_xi, new_yi, lb_i, new_xj, new_yj, lb_j, B):
+        return None
+    if _collides_any(new_xi, new_yi, lb_i, positions, bboxes, B, i, j):
+        return None
+    if _collides_any(new_xj, new_yj, lb_j, positions, bboxes, B, i, j):
+        return None
+    return (new_xi, new_yi, new_xj, new_yj)
+
+
+def _center_nets_wire(net_codes, positions, center_offsets, active_nets, is_manhattan, override=None):
+    total = 0.0
+    for code in net_codes:
+        pts = []
+        for m_idx in active_nets[code]:
+            if override is not None and m_idx in override:
+                px, py = override[m_idx]
+            else:
+                px, py = positions[m_idx]
+            ox, oy = center_offsets[m_idx]
+            pts.append((px + ox, py + oy))
+        total += _mst_wire(pts, is_manhattan)
+    return total
+
+
+def _swap_exact_gain(i, j, new_pos_tuple, positions, center_offsets, mod_nets, active_nets, is_manhattan):
+    nxi, nyi, nxj, nyj = new_pos_tuple
+    affected = sorted(set(mod_nets[i]) | set(mod_nets[j]))
+    if not affected:
+        return 0.0
+    before = _center_nets_wire(affected, positions, center_offsets, active_nets, is_manhattan)
+    after = _center_nets_wire(
+        affected,
+        positions,
+        center_offsets,
+        active_nets,
+        is_manhattan,
+        override={i: (nxi, nyi), j: (nxj, nyj)},
+    )
+    return before - after
+
+
+def _find_sector_neighbors(i, movable_set, positions, center_offsets):
+    cx = positions[i][0] + center_offsets[i][0]
+    cy = positions[i][1] + center_offsets[i][1]
+    candidates = []
+    for j in movable_set:
+        if j == i:
+            continue
+        jx = positions[j][0] + center_offsets[j][0]
+        jy = positions[j][1] + center_offsets[j][1]
+        dx, dy = jx - cx, jy - cy
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            continue
+        dist = math.hypot(dx, dy)
+        angle = math.atan2(dy, dx)
+        sector = int(math.floor((angle + math.pi) / (math.pi / 4.0))) % 8
+        candidates.append((dist, sector, j))
+    if not candidates:
+        return []
+    sector_best = {}
+    for dist, sector, j in candidates:
+        if sector not in sector_best or dist < sector_best[sector][0]:
+            sector_best[sector] = (dist, j)
+    res = {j for _d, j in sector_best.values()}
+    candidates.sort()
+    for _d, _s, j in candidates[:4]:
+        res.add(j)
+    return sorted(res)
+
+
+def _element_weighted_order(movable, positions, center_offsets, c, is_manhattan):
+    scores = []
+    for i in movable:
+        cxi = positions[i][0] + center_offsets[i][0]
+        cyi = positions[i][1] + center_offsets[i][1]
+        total = 0.0
+        for j in movable:
+            if j == i or c[i][j] == 0.0:
+                continue
+            cxj = positions[j][0] + center_offsets[j][0]
+            cyj = positions[j][1] + center_offsets[j][1]
+            d = (abs(cxi - cxj) + abs(cyi - cyj)) if is_manhattan else math.hypot(cxi - cxj, cyi - cyj)
+            total += c[i][j] * d
+        scores.append((i, total))
+    scores.sort(key=lambda t: (-t[1], t[0]))
+    return [i for i, _ in scores]
+
+
+def _classic_batch_task(args):
+    pair_slice, positions, bboxes, center_offsets, inner_rect, B, mod_nets, active_nets, is_manhattan = args
+    out = []
+    for i, j in pair_slice:
+        swapped = _can_swap_centers(i, j, positions, bboxes, center_offsets, inner_rect, B)
+        if swapped is None:
+            continue
+        gain = _swap_exact_gain(
+            i, j, swapped, positions, center_offsets, mod_nets, active_nets, is_manhattan
+        )
+        if gain > 1e-9:
+            out.append((gain, i, j, swapped))
+    return out
+
+
+# 1. Матричный классический (групповой батчевый обмен пар центров корпусов)
+def solve_matrix_classic(
+    c,
+    initial_positions,
+    inner_rect,
+    bboxes,
+    center_offsets,
+    B,
+    fixed_elem,
+    metric_name,
+    active_nets,
+    max_iters=200,
+    threads=1,
+):
+    n = len(c)
+    positions = [initial_positions[i] for i in range(n)]
+    if n < 2:
+        return {i: positions[i] for i in range(n)}
+
+    mod_nets = [[] for _ in range(n)]
+    for code, mods in active_nets.items():
+        for m_idx in mods:
+            mod_nets[m_idx].append(code)
+
+    movable = [i for i in range(n) if fixed_elem is None or i != fixed_elem]
+    if len(movable) < 2:
+        return {i: positions[i] for i in range(n)}
+
+    is_manhattan = (metric_name == "manhattan")
+    all_pairs = [
+        (movable[ix], movable[iy])
+        for ix in range(len(movable))
+        for iy in range(ix + 1, len(movable))
+    ]
+
+    pool = None
+    if threads > 1 and len(all_pairs) >= 120:
+        try:
+            pool = Pool(processes=threads)
+        except Exception:
+            pool = None
+
+    try:
+        for _ in range(max_iters):
+            candidates = []
+            if pool is not None:
+                step = max(1, (len(all_pairs) + threads * 2 - 1) // (threads * 2))
+                tasks = [
+                    (
+                        all_pairs[s:s + step],
+                        positions,
+                        bboxes,
+                        center_offsets,
+                        inner_rect,
+                        B,
+                        mod_nets,
+                        active_nets,
+                        is_manhattan,
+                    )
+                    for s in range(0, len(all_pairs), step)
+                ]
+                try:
+                    for part in pool.map(_classic_batch_task, tasks, chunksize=1):
+                        candidates.extend(part)
+                except Exception:
+                    candidates = _classic_batch_task(
+                        (all_pairs, positions, bboxes, center_offsets, inner_rect, B, mod_nets, active_nets, is_manhattan)
+                    )
+            else:
+                candidates = _classic_batch_task(
+                    (all_pairs, positions, bboxes, center_offsets, inner_rect, B, mod_nets, active_nets, is_manhattan)
+                )
+
+            if not candidates:
+                break
+
+            candidates.sort(key=lambda t: (-t[0], t[1], t[2]))
+            used = set()
+            applied = 0
+            for _gain, i, j, _swapped in candidates:
+                if i in used or j in used:
+                    continue
+                swapped_now = _can_swap_centers(i, j, positions, bboxes, center_offsets, inner_rect, B)
+                if swapped_now is None:
+                    continue
+                gain_now = _swap_exact_gain(
+                    i, j, swapped_now, positions, center_offsets, mod_nets, active_nets, is_manhattan
+                )
+                if gain_now <= 1e-9:
+                    continue
+                nxi, nyi, nxj, nyj = swapped_now
+                positions[i] = (nxi, nyi)
+                positions[j] = (nxj, nyj)
+                used.add(i)
+                used.add(j)
+                applied += 1
+
+            if applied == 0:
+                break
+    finally:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+
+    return {i: positions[i] for i in range(n)}
+
+
+# 3. Упорядоченный классический (обход в порядке убывания связности, обмен центров с соседями)
+def solve_ordered_classic(
+    c,
+    initial_positions,
+    inner_rect,
+    bboxes,
+    center_offsets,
+    B,
+    fixed_elem,
+    metric_name,
+    active_nets,
+    max_iters=200,
+    threads=1,
+):
+    n = len(c)
+    positions = [initial_positions[i] for i in range(n)]
+    if n < 2:
+        return {i: positions[i] for i in range(n)}
+
+    mod_nets = [[] for _ in range(n)]
+    for code, mods in active_nets.items():
+        for m_idx in mods:
+            mod_nets[m_idx].append(code)
+
+    movable = [i for i in range(n) if fixed_elem is None or i != fixed_elem]
+    if len(movable) < 2:
+        return {i: positions[i] for i in range(n)}
+
+    movable_set = set(movable)
+    is_manhattan = (metric_name == "manhattan")
+    order = _element_weighted_order(movable, positions, center_offsets, c, is_manhattan)
+
+    for _ in range(max_iters):
+        improved = False
+        for i in order:
+            best_gain = 1e-9
+            best_j = None
+            best_swap = None
+            for j in _find_sector_neighbors(i, movable_set, positions, center_offsets):
+                swapped = _can_swap_centers(i, j, positions, bboxes, center_offsets, inner_rect, B)
+                if swapped is None:
+                    continue
+                gain = _swap_exact_gain(
+                    i, j, swapped, positions, center_offsets, mod_nets, active_nets, is_manhattan
+                )
+                if gain > best_gain:
+                    best_gain = gain
+                    best_j = j
+                    best_swap = swapped
+            if best_j is not None and best_swap is not None:
+                nxi, nyi, nxj, nyj = best_swap
+                positions[i] = (nxi, nyi)
+                positions[best_j] = (nxj, nyj)
+                improved = True
+                order = _element_weighted_order(movable, positions, center_offsets, c, is_manhattan)
+                break
+        if not improved:
+            break
+
+    return {i: positions[i] for i in range(n)}
+
+
+def _eval_grid_candidates_for_element(i, positions, state, top_k=10):
     inner_rect = state['inner_rect']
     bboxes = state['bboxes']
     center_offsets = state['center_offsets']
@@ -435,11 +409,10 @@ def _eval_grid_element(i, positions, state):
     step_g = state['step_g']
     c = state['c']
     adj = state['adj']
-    fixed_elem = state['fixed_elem']
+    movable_set = state['movable_set']
     is_manhattan = state['is_manhattan']
     mod_nets = state['mod_nets']
     active_nets = state['active_nets']
-    pads_by_mod = state['pads_by_mod']
     n = len(positions)
 
     lb_i = bboxes[i]
@@ -462,33 +435,14 @@ def _eval_grid_element(i, positions, state):
 
     candidates = []
 
-    for j in range(n):
-        if j == i or (fixed_elem is not None and j == fixed_elem):
+    for j in _find_sector_neighbors(i, movable_set, positions, center_offsets):
+        swapped = _can_swap_centers(i, j, positions, bboxes, center_offsets, inner_rect, B)
+        if swapped is None:
             continue
+        new_xi, new_yi, new_xj, new_yj = swapped
         lb_j = bboxes[j]
         ox_j, oy_j = center_offsets[j]
         cur_xj, cur_yj = positions[j]
-
-        new_xi = cur_xj + ox_j - ox_i
-        new_yi = cur_yj + oy_j - oy_i
-        new_xj = cur_xi + ox_i - ox_j
-        new_yj = cur_yi + oy_i - oy_j
-
-        if not _within_inner(new_xi, new_yi, lb_i, inner_rect):
-            continue
-        if not _within_inner(new_xj, new_yj, lb_j, inner_rect):
-            continue
-        if _collides_any(new_xi, new_yi, lb_i, positions, bboxes, B, i, j):
-            continue
-        if _collides_any(new_xj, new_yj, lb_j, positions, bboxes, B, i, j):
-            continue
-        if (
-            new_xi + lb_i[0] < new_xj + lb_j[2] + B - 1e-9
-            and new_xi + lb_i[2] > new_xj + lb_j[0] - B + 1e-9
-            and new_yi + lb_i[1] < new_yj + lb_j[3] + B - 1e-9
-            and new_yi + lb_i[3] > new_yj + lb_j[1] - B + 1e-9
-        ):
-            continue
 
         ncxi, ncyi = new_xi + ox_i, new_yi + oy_i
         ncxj, ncyj = new_xj + ox_j, new_yj + oy_j
@@ -543,54 +497,50 @@ def _eval_grid_element(i, positions, state):
                 candidates.append((fast_gain, -1, gx, gy, 0.0, 0.0))
 
     if not candidates:
-        return None
+        return []
 
     candidates.sort(key=lambda x: -x[0])
-    top_candidates = candidates[:10]
+    top_candidates = candidates[:top_k]
 
-    def _nets_wire(net_codes, override_pos):
-        total = 0.0
-        for code in net_codes:
-            pts = []
-            for m_idx, pad_num in active_nets[code]:
-                lx, ly = pads_by_mod[m_idx][pad_num]
-                px, py = override_pos.get(m_idx, positions[m_idx])
-                pts.append((px + lx, py + ly))
-            total += _mst_wire(pts, is_manhattan)
-        return total
-
-    best_exact_gain = 0.0
-    best_move = None
-
+    exact_moves = []
     for _fg, j, nxi, nyi, nxj, nyj in top_candidates:
         if j >= 0:
             affected = sorted(set(mod_nets[i]) | set(mod_nets[j]))
-            base_w = _nets_wire(affected, {})
-            new_w = _nets_wire(affected, {i: (nxi, nyi), j: (nxj, nyj)})
+            base_w = _center_nets_wire(affected, positions, center_offsets, active_nets, is_manhattan)
+            new_w = _center_nets_wire(
+                affected, positions, center_offsets, active_nets, is_manhattan,
+                override={i: (nxi, nyi), j: (nxj, nyj)},
+            )
         else:
             affected = mod_nets[i]
-            base_w = _nets_wire(affected, {})
-            new_w = _nets_wire(affected, {i: (nxi, nyi)})
+            base_w = _center_nets_wire(affected, positions, center_offsets, active_nets, is_manhattan)
+            new_w = _center_nets_wire(
+                affected, positions, center_offsets, active_nets, is_manhattan,
+                override={i: (nxi, nyi)},
+            )
 
         gain = base_w - new_w
-        if gain > best_exact_gain + 1e-9:
-            best_exact_gain = gain
-            best_move = (gain, i, j, nxi, nyi, nxj, nyj)
+        if gain > 1e-9:
+            exact_moves.append((gain, i, j, nxi, nyi, nxj, nyj))
 
-    return best_move
+    exact_moves.sort(key=lambda x: (-x[0], x[1], x[2]))
+    return exact_moves
 
 
 def _grid_worker_batch(args):
-    indices, positions = args
+    indices, positions, all_candidates = args
     res = []
     for i in indices:
-        mv = _eval_grid_element(i, positions, _GRID_STATE)
-        if mv is not None:
-            res.append(mv)
+        mvs = _eval_grid_candidates_for_element(i, positions, _GRID_STATE)
+        if mvs:
+            if all_candidates:
+                res.extend(mvs[:3])
+            else:
+                res.append(mvs[0])
     return res
 
 
-def solve_version_2_grid(
+def _run_grid_solver(
     c,
     initial_positions,
     inner_rect,
@@ -601,7 +551,7 @@ def solve_version_2_grid(
     fixed_elem,
     metric_name,
     active_nets,
-    pads_by_mod,
+    matrix_batch_mode=False,
     max_iters=60,
     threads=1,
 ):
@@ -616,17 +566,19 @@ def solve_version_2_grid(
     ]
 
     mod_nets = [[] for _ in range(n)]
-    for code, pins in active_nets.items():
-        seen = set()
-        for m_idx, _pad_num in pins:
-            if m_idx not in seen:
-                seen.add(m_idx)
-                mod_nets[m_idx].append(code)
+    for code, mods in active_nets.items():
+        for m_idx in mods:
+            mod_nets[m_idx].append(code)
 
-    order = sorted(range(n), key=lambda e: (-sum(c[e]), e))
-    movable = [i for i in order if fixed_elem is None or i != fixed_elem]
-    if not movable:
+    is_manhattan = (metric_name == "manhattan")
+    raw_movable = [i for i in range(n) if fixed_elem is None or i != fixed_elem]
+    if not raw_movable:
         return {i: positions[i] for i in range(n)}
+
+    if matrix_batch_mode:
+        movable = sorted(raw_movable)
+    else:
+        movable = _element_weighted_order(raw_movable, positions, center_offsets, c, is_manhattan)
 
     usable_w = inner_rect[2] - inner_rect[0]
     usable_h = inner_rect[3] - inner_rect[1]
@@ -642,11 +594,10 @@ def solve_version_2_grid(
         'step_g': step_g,
         'c': c,
         'adj': adj,
-        'fixed_elem': fixed_elem,
-        'is_manhattan': (metric_name == "manhattan"),
+        'movable_set': set(raw_movable),
+        'is_manhattan': is_manhattan,
         'mod_nets': mod_nets,
         'active_nets': active_nets,
-        'pads_by_mod': pads_by_mod,
     }
 
     pool = None
@@ -658,12 +609,15 @@ def solve_version_2_grid(
 
     try:
         for _ in range(max_iters):
+            if not matrix_batch_mode:
+                movable = _element_weighted_order(raw_movable, positions, center_offsets, c, is_manhattan)
+
             moves = []
             if pool is not None:
                 n_chunks = max(1, threads * 2)
                 chunk_size = max(1, (len(movable) + n_chunks - 1) // n_chunks)
                 batches = [
-                    (movable[s:s + chunk_size], positions)
+                    (movable[s:s + chunk_size], positions, matrix_batch_mode)
                     for s in range(0, len(movable), chunk_size)
                 ]
                 try:
@@ -671,10 +625,10 @@ def solve_version_2_grid(
                         moves.extend(part)
                 except Exception:
                     _init_grid_worker(state)
-                    moves = _grid_worker_batch((movable, positions))
+                    moves = _grid_worker_batch((movable, positions, matrix_batch_mode))
             else:
                 _init_grid_worker(state)
-                moves = _grid_worker_batch((movable, positions))
+                moves = _grid_worker_batch((movable, positions, matrix_batch_mode))
 
             if not moves:
                 break
@@ -682,6 +636,8 @@ def solve_version_2_grid(
             moves.sort(key=lambda x: (-x[0], x[1], x[2]))
 
             locked_elems = set()
+            used_holes = set()
+            applied_pairs = []
             applied = 0
             for _gain, i, j, nxi, nyi, nxj, nyj in moves:
                 if i in locked_elems or (j >= 0 and j in locked_elems):
@@ -692,32 +648,111 @@ def solve_version_2_grid(
                 if _collides_any(nxi, nyi, lb_i, positions, bboxes, B, i, j):
                     continue
                 if j >= 0:
+                    if matrix_batch_mode and any(
+                        c[i][u] > 0 or (v >= 0 and c[i][v] > 0) or c[j][u] > 0 or (v >= 0 and c[j][v] > 0)
+                        for u, v in applied_pairs
+                    ):
+                        continue
                     lb_j = bboxes[j]
                     if not _within_inner(nxj, nyj, lb_j, inner_rect):
                         continue
-                    if _collides_any(nxj, nyj, lb_j, positions, bboxes, B, i, j):
+                    if _boxes_overlap(nxi, nyi, lb_i, nxj, nyj, lb_j, B):
                         continue
-                    if (
-                        nxi + lb_i[0] < nxj + lb_j[2] + B - 1e-9
-                        and nxi + lb_i[2] > nxj + lb_j[0] - B + 1e-9
-                        and nyi + lb_i[1] < nyj + lb_j[3] + B - 1e-9
-                        and nyi + lb_i[3] > nyj + lb_j[1] - B + 1e-9
-                    ):
+                    if _collides_any(nxj, nyj, lb_j, positions, bboxes, B, i, j):
                         continue
                     positions[i] = (nxi, nyi)
                     positions[j] = (nxj, nyj)
                     locked_elems.add(i)
                     locked_elems.add(j)
+                    if matrix_batch_mode:
+                        applied_pairs.append((i, j))
                 else:
+                    hole_key = (round(nxi, 6), round(nyi, 6))
+                    if hole_key in used_holes:
+                        continue
+                    if matrix_batch_mode and any(
+                        c[i][u] > 0 or (v >= 0 and c[i][v] > 0)
+                        for u, v in applied_pairs
+                    ):
+                        continue
                     positions[i] = (nxi, nyi)
                     locked_elems.add(i)
+                    used_holes.add(hole_key)
+                    if matrix_batch_mode:
+                        applied_pairs.append((i, -1))
                 applied += 1
 
             if applied == 0:
                 break
+            if matrix_batch_mode:
+                applied_pairs = []
     finally:
         if pool is not None:
             pool.terminate()
             pool.join()
 
     return {i: positions[i] for i in range(n)}
+
+
+# 2. Матричный обновленный
+def solve_matrix_updated(
+    c,
+    initial_positions,
+    inner_rect,
+    bboxes,
+    center_offsets,
+    B,
+    C,
+    fixed_elem,
+    metric_name,
+    active_nets,
+    max_iters=60,
+    threads=1,
+):
+    return _run_grid_solver(
+        c=c,
+        initial_positions=initial_positions,
+        inner_rect=inner_rect,
+        bboxes=bboxes,
+        center_offsets=center_offsets,
+        B=B,
+        C=C,
+        fixed_elem=fixed_elem,
+        metric_name=metric_name,
+        active_nets=active_nets,
+        matrix_batch_mode=True,
+        max_iters=max_iters,
+        threads=threads,
+    )
+
+
+# 4. Упорядоченный обновленный
+def solve_ordered_updated(
+    c,
+    initial_positions,
+    inner_rect,
+    bboxes,
+    center_offsets,
+    B,
+    C,
+    fixed_elem,
+    metric_name,
+    active_nets,
+    max_iters=60,
+    threads=1,
+):
+    return _run_grid_solver(
+        c=c,
+        initial_positions=initial_positions,
+        inner_rect=inner_rect,
+        bboxes=bboxes,
+        center_offsets=center_offsets,
+        B=B,
+        C=C,
+        fixed_elem=fixed_elem,
+        metric_name=metric_name,
+        active_nets=active_nets,
+        matrix_batch_mode=False,
+        max_iters=max_iters,
+        threads=threads,
+    )

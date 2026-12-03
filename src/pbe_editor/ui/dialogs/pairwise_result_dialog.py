@@ -16,9 +16,10 @@ from pbe_editor.core.pairwise_placer import PairwiseAlgoVersion, PairwiseDirecti
 
 
 VERSION_LABELS = {
-    PairwiseAlgoVersion.VERSION_1: "Реализация 1",
-    PairwiseAlgoVersion.VERSION_2_LEGACY: "Реализация 2 классическая",
-    PairwiseAlgoVersion.VERSION_2: "Реализация 2 обновленная",
+    PairwiseAlgoVersion.MATRIX_CLASSIC: "Матричный классический",
+    PairwiseAlgoVersion.MATRIX_UPDATED: "Матричный обновленный",
+    PairwiseAlgoVersion.ORDERED_CLASSIC: "Упорядоченный классический",
+    PairwiseAlgoVersion.ORDERED_UPDATED: "Упорядоченный обновленный",
 }
 
 DIRECTIVE_LABELS = {

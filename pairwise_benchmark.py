@@ -16,13 +16,13 @@ from pbe_editor.core.autoplacer import (  # noqa: E402
     Metric,
     OptimizationMode,
     _BoardSnapshot,
-    _snapshot_wire_lengths,
 )
 from pbe_editor.core.pairwise_placer import (  # noqa: E402
     PairwiseAlgoVersion,
     PairwiseDirectiveMode,
     PairwiseParams,
     PairwisePlacer,
+    snapshot_center_wire_lengths,
 )
 
 
@@ -140,12 +140,13 @@ def _format_table(title: str, rows: list[list[str]]) -> str:
 def _benchmark_single_board(brd_path: Path, board_idx: int, total_boards: int) -> str:
     board = _load_board_readonly(brd_path)
     snapshot = _BoardSnapshot(board)
-    init_euc, init_man = _snapshot_wire_lengths(snapshot)
+    init_euc, init_man = snapshot_center_wire_lengths(snapshot)
 
     versions = [
-        ("Таблица 1 — Реализация 1 (матричная)", PairwiseAlgoVersion.VERSION_1),
-        ("Таблица 2 — Реализация 2 v1 (устаревшая)", PairwiseAlgoVersion.VERSION_2_LEGACY),
-        ("Таблица 3 — Реализация 2 v2 (упорядоченная)", PairwiseAlgoVersion.VERSION_2),
+        ("Таблица 1 — Матричный классический", PairwiseAlgoVersion.MATRIX_CLASSIC),
+        ("Таблица 2 — Матричный обновленный", PairwiseAlgoVersion.MATRIX_UPDATED),
+        ("Таблица 3 — Упорядоченный классический", PairwiseAlgoVersion.ORDERED_CLASSIC),
+        ("Таблица 4 — Упорядоченный обновленный", PairwiseAlgoVersion.ORDERED_UPDATED),
     ]
     metrics = [
         ("Евкл.", Metric.EUCLIDEAN),
@@ -251,14 +252,14 @@ def run_batch(target_path: Path, out_path: Path | None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Пакетный замер алгоритмов парных перестановок для файла .brd или директории со схемами"
+        description="Пакетный замер 4 реализаций алгоритма парных перестановок"
     )
     parser.add_argument("target", help="Путь к файлу схемы (.brd) или к папке с файлами .brd")
     parser.add_argument(
         "-o",
         "--output",
         default=None,
-        help="Путь к общему выходному текстовому файлу (по умолчанию all_boards_results.txt в выбранной папке)",
+        help="Путь к общему выходному текстовому файлу (по умолчанию all_boards_results.txt)",
     )
     args = parser.parse_args()
 
