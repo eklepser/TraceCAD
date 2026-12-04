@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import QMessageBox
 from pbe_editor.ui.dialogs.autoplace_dialog import AutoPlaceDialog
 from pbe_editor.ui.dialogs.autoplace_result_dialog import AutoPlaceResultDialog
-from pbe_editor.core.autoplacer import run_auto_placement
+from pbe_editor.core.placement import run_auto_placement
 
 
 class AutoplaceCommandsMixin:

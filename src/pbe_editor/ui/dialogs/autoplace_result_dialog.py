@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QTableWidget,
 from constants import Styles
 from common.ui.dialogs.headerless_dialog import HeaderlessDialog
 from common.ui.qss import TABLE_QSS
-from pbe_editor.core.autoplacer import JMethod, OptimizationMode
+from pbe_editor.core.placement import JMethod, OptimizationMode
 
 
 J_METHOD_LABELS = {

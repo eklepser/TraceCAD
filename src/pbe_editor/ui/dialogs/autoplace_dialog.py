@@ -4,7 +4,7 @@ from PySide6.QtWidgets import (QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
 from constants import Styles
 from common.ui.dialogs.headerless_dialog import HeaderlessDialog
 from common.ui.qss import inline_combo_qss
-from pbe_editor.core.autoplacer import (
+from pbe_editor.core.placement import (
     PlacementParams, Metric, DirectiveMode, DirectivePosition, JMethod, OptimizationMode
 )
 

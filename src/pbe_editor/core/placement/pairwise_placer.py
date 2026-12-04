@@ -3,13 +3,18 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 
-from pbe_editor.core import pairwise_algorithm as algo
-from pbe_editor.core.autoplacer import (
+from pbe_editor.core.placement.common import (
+    BoardSnapshot,
     Metric,
     OptimizationMode,
-    _BoardSnapshot,
-    _mst_length,
+    build_connectivity_matrix,
+    mst_length,
+    pick_directive_element,
 )
+from pbe_editor.core.placement.matrix_classic import run_matrix_classic
+from pbe_editor.core.placement.matrix_updated import run_matrix_updated
+from pbe_editor.core.placement.ordered_classic import run_ordered_classic
+from pbe_editor.core.placement.ordered_updated import run_ordered_updated
 
 
 class PairwiseAlgoVersion(Enum):
@@ -19,6 +24,12 @@ class PairwiseAlgoVersion(Enum):
     ORDERED_UPDATED = "ordered_updated"
 
 
+class PairwiseDirectiveMode(Enum):
+    NONE = "none"
+    LARGEST = "largest"
+    MOST_CONNECTED = "most_connected"
+
+
 @dataclass
 class PairwiseParams:
     A: float = 2.0
@@ -26,19 +37,9 @@ class PairwiseParams:
     C: float = 1.25
     algo_version: PairwiseAlgoVersion = PairwiseAlgoVersion.MATRIX_CLASSIC
     metric: Metric = Metric.EUCLIDEAN
-    directive_mode: "PairwiseDirectiveMode" = None
+    directive_mode: PairwiseDirectiveMode = PairwiseDirectiveMode.NONE
     optimization_mode: OptimizationMode = OptimizationMode.D_C2
     threads: int = 1
-
-    def __post_init__(self):
-        if self.directive_mode is None:
-            self.directive_mode = PairwiseDirectiveMode.NONE
-
-
-class PairwiseDirectiveMode(Enum):
-    NONE = "none"
-    LARGEST = "largest"
-    MOST_CONNECTED = "most_connected"
 
 
 @dataclass
@@ -58,6 +59,8 @@ class PairwiseResult:
     opt_time_seconds: float = 0.0
     shifted_count: int = 0
     threads_used: int = 1
+    init_wire_euclidean: float = 0.0
+    init_wire_manhattan: float = 0.0
 
 
 def snapshot_center_wire_lengths(snapshot):
@@ -80,8 +83,8 @@ def snapshot_center_wire_lengths(snapshot):
             )
             for i in sorted(mod_set)
         ]
-        euc += _mst_length(pts, Metric.EUCLIDEAN)
-        man += _mst_length(pts, Metric.MANHATTAN)
+        euc += mst_length(pts, False)
+        man += mst_length(pts, True)
     return euc, man
 
 
@@ -106,9 +109,11 @@ class PairwisePlacer:
         self.center_offsets = [m['center_offset'] for m in snapshot.modules]
         self.positions = {}
         self.shifted_count = 0
-        self.threads_used = max(1, int(getattr(params, "threads", 1)))
-
-        self.c = algo.calc_connectivity_matrix(snapshot)
+        if params.algo_version in (PairwiseAlgoVersion.MATRIX_UPDATED, PairwiseAlgoVersion.ORDERED_UPDATED):
+            self.threads_used = max(1, int(getattr(params, "threads", 1)))
+        else:
+            self.threads_used = 1
+        self.r_mat = build_connectivity_matrix(snapshot)
 
     def _get_box(self, i, gx, gy):
         lb = self.bboxes[i]
@@ -145,64 +150,28 @@ class PairwisePlacer:
         if min_gx > max_gx + 1e-9 or min_gy > max_gy + 1e-9:
             ref = self.snap.modules[i]['reference']
             raise RuntimeError(f"Корпус {ref} не помещается на плату с заданным отступом A.")
-        nx = max(min_gx, min(max_gx, gx))
-        ny = max(min_gy, min(max_gy, gy))
-        return (nx, ny)
+        return (max(min_gx, min(max_gx, gx)), max(min_gy, min(max_gy, gy)))
 
-    def _snap_near(self, i, gx, gy):
+    def _snap_near(self, i, gx, gy, step):
         lb = self.bboxes[i]
-        g = self.p.C
-        ix_lo = math.ceil((self.inner_rect[0] - lb[0]) / g - 1e-9)
-        ix_hi = math.floor((self.inner_rect[2] - lb[2]) / g + 1e-9)
-        iy_lo = math.ceil((self.inner_rect[1] - lb[1]) / g - 1e-9)
-        iy_hi = math.floor((self.inner_rect[3] - lb[3]) / g + 1e-9)
+        ix_lo = math.ceil((self.inner_rect[0] - lb[0]) / step - 1e-9)
+        ix_hi = math.floor((self.inner_rect[2] - lb[2]) / step + 1e-9)
+        iy_lo = math.ceil((self.inner_rect[1] - lb[1]) / step - 1e-9)
+        iy_hi = math.floor((self.inner_rect[3] - lb[3]) / step + 1e-9)
         if ix_lo > ix_hi or iy_lo > iy_hi:
             return None
-        ix = max(ix_lo, min(ix_hi, round(gx / g)))
-        iy = max(iy_lo, min(iy_hi, round(gy / g)))
-        return (ix * g, iy * g)
+        ix = max(ix_lo, min(ix_hi, round(gx / step)))
+        iy = max(iy_lo, min(iy_hi, round(gy / step)))
+        return (ix * step, iy * step)
 
-    def _prepare_initial_positions(self, fixed_elem):
-        shifted = 0
-        placed = {}
-        order = list(range(self.n))
-        if fixed_elem is not None:
-            order.remove(fixed_elem)
-            order.insert(0, fixed_elem)
+    def _find_nearest_free(self, i, target_x, target_y, placed, step):
+        ix_lo = math.ceil((self.inner_rect[0] - self.bboxes[i][0]) / step - 1e-9)
+        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / step + 1e-9)
+        iy_lo = math.ceil((self.inner_rect[1] - self.bboxes[i][1]) / step - 1e-9)
+        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / step + 1e-9)
 
-        for i in order:
-            mod = self.snap.modules[i]
-            ox, oy = mod['x'], mod['y']
-            box = self._get_box(i, ox, oy)
-            needs_move = False
-            if not self._within_board(box) or self._collides_with(box, placed):
-                needs_move = True
-
-            if needs_move:
-                tx, ty = self._clamp_to_inner(i, ox, oy)
-                snapped = self._snap_near(i, tx, ty)
-                cand = snapped if snapped is not None else (tx, ty)
-                cbox = self._get_box(i, *cand)
-                if self._within_board(cbox) and not self._collides_with(cbox, placed):
-                    placed[i] = cand
-                else:
-                    placed[i] = self._find_nearest_free(i, tx, ty, placed)
-                shifted += 1
-            else:
-                placed[i] = (ox, oy)
-
-        self.shifted_count = shifted
-        return placed
-
-    def _find_nearest_free(self, i, target_x, target_y, placed):
-        g = max(0.25, self.p.C)
-        ix_lo = math.ceil((self.inner_rect[0] - self.bboxes[i][0]) / g - 1e-9)
-        ix_hi = math.floor((self.inner_rect[2] - self.bboxes[i][2]) / g + 1e-9)
-        iy_lo = math.ceil((self.inner_rect[1] - self.bboxes[i][1]) / g - 1e-9)
-        iy_hi = math.floor((self.inner_rect[3] - self.bboxes[i][3]) / g + 1e-9)
-
-        cx = max(ix_lo, min(ix_hi, round(target_x / g)))
-        cy = max(iy_lo, min(iy_hi, round(target_y / g)))
+        cx = max(ix_lo, min(ix_hi, round(target_x / step)))
+        cy = max(iy_lo, min(iy_hi, round(target_y / step)))
         max_r = max(ix_hi - ix_lo, iy_hi - iy_lo) + 1
 
         for r in range(max_r + 1):
@@ -217,7 +186,7 @@ class PairwisePlacer:
                     iy = cy + dy
                     if iy < iy_lo or iy > iy_hi:
                         continue
-                    gx, gy = ix * g, iy * g
+                    gx, gy = ix * step, iy * step
                     box = self._get_box(i, gx, gy)
                     if self._within_board(box) and not self._collides_with(box, placed):
                         d = math.hypot(gx - target_x, gy - target_y)
@@ -229,6 +198,32 @@ class PairwisePlacer:
 
         ref = self.snap.modules[i]['reference']
         raise RuntimeError(f"Не удалось разместить корпус {ref} без пересечений с заданным зазором B.")
+
+    def _prepare_initial_positions(self):
+        """Проверка соблюдения зазоров A и B на старте и минимальный сдвиг нарушающих корпусов."""
+        shifted = 0
+        placed = {}
+        repair_step = max(0.125, self.p.C / 2.0)
+
+        for i in range(self.n):
+            mod = self.snap.modules[i]
+            ox, oy = mod['x'], mod['y']
+            box = self._get_box(i, ox, oy)
+            if not self._within_board(box) or self._collides_with(box, placed):
+                tx, ty = self._clamp_to_inner(i, ox, oy)
+                snapped = self._snap_near(i, tx, ty, repair_step)
+                cand = snapped if snapped is not None else (tx, ty)
+                cbox = self._get_box(i, *cand)
+                if self._within_board(cbox) and not self._collides_with(cbox, placed):
+                    placed[i] = cand
+                else:
+                    placed[i] = self._find_nearest_free(i, tx, ty, placed, repair_step)
+                shifted += 1
+            else:
+                placed[i] = (ox, oy)
+
+        self.shifted_count = shifted
+        return placed
 
     def _get_mod_center(self, i):
         ox, oy = self.center_offsets[i]
@@ -247,11 +242,11 @@ class PairwisePlacer:
                 nets.setdefault(pad_net.net_code, set()).add(i)
         return {code: sorted(mods) for code, mods in nets.items() if len(mods) >= 2}
 
-    def _calc_total_wire(self, metric):
+    def _calc_total_wire(self, is_manhattan: bool):
         total = 0.0
         for mod_ids in self._get_active_net_modules().values():
             pts = [self._get_mod_center(i) for i in mod_ids]
-            total += _mst_length(pts, metric)
+            total += mst_length(pts, is_manhattan)
         return total
 
     def _opt_step(self):
@@ -263,7 +258,104 @@ class PairwisePlacer:
             return self.p.C / 4.0
         return 0.0
 
+    def _find_contact_clusters(self, fixed_elem, d):
+        """
+        Формирует кластеры элементов, которые стоят близко друг к другу (в пределах B + 2*d)
+        и не содержат директивный (неподвижный) элемент.
+        """
+        clusters = []
+        visited = set()
+        tol = self.p.B + d * 2.0 + 1e-6
+
+        for start in range(self.n):
+            if start in visited or (fixed_elem is not None and start == fixed_elem):
+                continue
+            comp = []
+            stack = [start]
+            visited.add(start)
+            has_fixed = False
+
+            while stack:
+                u = stack.pop()
+                if fixed_elem is not None and u == fixed_elem:
+                    has_fixed = True
+                comp.append(u)
+                ux, uy = self.positions[u]
+                ub = self._get_box(u, ux, uy)
+
+                for v in range(self.n):
+                    if v in visited:
+                        continue
+                    vx, vy = self.positions[v]
+                    vb = self._get_box(v, vx, vy)
+                    gap_x = max(0.0, vb[0] - ub[2], ub[0] - vb[2])
+                    gap_y = max(0.0, vb[1] - ub[3], ub[1] - vb[3])
+                    if gap_x <= tol and gap_y <= tol:
+                        visited.add(v)
+                        stack.append(v)
+
+            if len(comp) >= 2 and not has_fixed:
+                clusters.append(comp)
+        return clusters
+
+    def _try_shift_cluster(self, cluster, dx, dy, active_nets, mod_nets, net_lengths, is_man):
+        """Пробует сдвинуть всю группу элементов cluster целиком на (dx, dy)."""
+        cluster_set = set(cluster)
+        new_coords = {}
+        for idx in cluster:
+            ox, oy = self.positions[idx]
+            nx = round(ox + dx, 6)
+            ny = round(oy + dy, 6)
+            box = self._get_box(idx, nx, ny)
+            if not self._within_board(box):
+                return False
+            for j in range(self.n):
+                if j in cluster_set:
+                    continue
+                ob = self._get_box(j, *self.positions[j])
+                if (
+                    box[0] < ob[2] + self.p.B - 1e-9
+                    and box[2] > ob[0] - self.p.B + 1e-9
+                    and box[1] < ob[3] + self.p.B - 1e-9
+                    and box[3] > ob[1] - self.p.B + 1e-9
+                ):
+                    return False
+            new_coords[idx] = (nx, ny)
+
+        affected_nets = set()
+        for idx in cluster:
+            affected_nets.update(mod_nets[idx])
+        if not affected_nets:
+            return False
+
+        cur_sub = sum(net_lengths[code] for code in affected_nets)
+        old_coords = {idx: self.positions[idx] for idx in cluster}
+        for idx, pos in new_coords.items():
+            self.positions[idx] = pos
+
+        cand_lens = {}
+        cand_sub = 0.0
+        for code in affected_nets:
+            pts = [self._get_mod_center(m_idx) for m_idx in active_nets[code]]
+            nl = mst_length(pts, is_man)
+            cand_lens[code] = nl
+            cand_sub += nl
+
+        if cand_sub < cur_sub - 1e-9:
+            for code, nl in cand_lens.items():
+                net_lengths[code] = nl
+            return True
+
+        for idx, pos in old_coords.items():
+            self.positions[idx] = pos
+        return False
+
     def _run_extra_optimization(self, fixed_elem):
+        """
+        Этап локальной оптимизации с шагом d:
+        1. Поштучный сдвиг элементов по 8 направлениям (±X, ±Y и диагонали).
+        2. Кластерный сдвиг плотных групп элементов целиком (устраняет эффект «перетягивания каната»).
+        """
         d = self._opt_step()
         if d <= 0:
             return
@@ -271,17 +363,30 @@ class PairwisePlacer:
         if not active_nets:
             return
 
+        is_man = (self.p.metric == Metric.MANHATTAN)
         mod_nets = [[] for _ in range(self.n)]
         net_lengths = {}
         for code, mod_ids in active_nets.items():
             pts = [self._get_mod_center(m_idx) for m_idx in mod_ids]
-            net_lengths[code] = _mst_length(pts, self.p.metric)
+            net_lengths[code] = mst_length(pts, is_man)
             for m_idx in mod_ids:
                 mod_nets[m_idx].append(code)
 
-        directions = ((d, 0.0), (-d, 0.0), (0.0, d), (0.0, -d))
+        directions = (
+            (d, 0.0),
+            (-d, 0.0),
+            (0.0, d),
+            (0.0, -d),
+            (d, d),
+            (d, -d),
+            (-d, d),
+            (-d, -d),
+        )
+
         for _ in range(100):
             improved = False
+
+            # Фаза 1: индивидуальные сдвиги элементов
             for i in range(self.n):
                 if fixed_elem is not None and i == fixed_elem:
                     continue
@@ -293,8 +398,8 @@ class PairwisePlacer:
 
                 for dx, dy in directions:
                     while True:
-                        nx = round((cur_x + dx) / d) * d
-                        ny = round((cur_y + dy) / d) * d
+                        nx = round(cur_x + dx, 6)
+                        ny = round(cur_y + dy, 6)
                         box = self._get_box(i, nx, ny)
                         if not self._within_board(box) or self._collides_with(box, self.positions, i):
                             break
@@ -303,7 +408,7 @@ class PairwisePlacer:
                         cand_sub = 0.0
                         for code in incident:
                             pts = [self._get_mod_center(m_idx) for m_idx in active_nets[code]]
-                            nl = _mst_length(pts, self.p.metric)
+                            nl = mst_length(pts, is_man)
                             cand_lens[code] = nl
                             cand_sub += nl
                         if cand_sub < cur_sub - 1e-9:
@@ -316,6 +421,13 @@ class PairwisePlacer:
                             self.positions[i] = (cur_x, cur_y)
                             break
 
+            # Фаза 2: групповой (кластерный) сдвиг плотных подгрупп элементов целиком
+            clusters = self._find_contact_clusters(fixed_elem, d)
+            for cluster in clusters:
+                for dx, dy in directions:
+                    while self._try_shift_cluster(cluster, dx, dy, active_nets, mod_nets, net_lengths, is_man):
+                        improved = True
+
             if not improved:
                 break
 
@@ -325,84 +437,55 @@ class PairwisePlacer:
         if self.n == 0:
             return PairwiseResult(
                 {}, 0.0, 0, 0, 0.0, 0.0, "",
-                board_width, board_length, 0.0, 0.0, 0.0, 0.0, 0, 1,
+                board_width, board_length, 0.0, 0.0, 0.0, 0.0, 0, 1, 0.0, 0.0,
             )
 
+        # 1. Валидация зазоров A и B на старте и фиксация исходной длины
+        init_pos = self._prepare_initial_positions()
+        self.positions = dict(init_pos)
+        init_w_euc = self._calc_total_wire(False)
+        init_w_man = self._calc_total_wire(True)
+
+        # 2. Запуск выбранной реализации парных перестановок
         pair_start = time.perf_counter()
 
-        fixed_elem = algo.pick_directive_element(self.bboxes, self.c, self.p.directive_mode.value)
-        init_pos = self._prepare_initial_positions(fixed_elem)
+        fixed_elem = pick_directive_element(self.bboxes, self.r_mat, self.p.directive_mode.value)
         active_nets = self._get_active_net_modules()
-
         metric_name = "manhattan" if self.p.metric == Metric.MANHATTAN else "euclidean"
         threads = self.threads_used
 
         if self.p.algo_version == PairwiseAlgoVersion.MATRIX_CLASSIC:
-            self.positions = algo.solve_matrix_classic(
-                self.c,
-                init_pos,
-                self.inner_rect,
-                self.bboxes,
-                self.center_offsets,
-                self.p.B,
-                fixed_elem,
-                metric_name,
-                active_nets,
-                threads=threads,
+            self.positions = run_matrix_classic(
+                self.r_mat, init_pos, self.inner_rect, self.bboxes, self.center_offsets,
+                self.p.B, fixed_elem, metric_name, active_nets, threads=threads,
             )
         elif self.p.algo_version == PairwiseAlgoVersion.MATRIX_UPDATED:
-            self.positions = algo.solve_matrix_updated(
-                self.c,
-                init_pos,
-                self.inner_rect,
-                self.bboxes,
-                self.center_offsets,
-                self.p.B,
-                self.p.C,
-                fixed_elem,
-                metric_name,
-                active_nets,
-                threads=threads,
+            self.positions = run_matrix_updated(
+                self.r_mat, init_pos, self.inner_rect, self.bboxes, self.center_offsets,
+                self.p.B, self.p.C, fixed_elem, metric_name, active_nets, threads=threads,
             )
         elif self.p.algo_version == PairwiseAlgoVersion.ORDERED_CLASSIC:
-            self.positions = algo.solve_ordered_classic(
-                self.c,
-                init_pos,
-                self.inner_rect,
-                self.bboxes,
-                self.center_offsets,
-                self.p.B,
-                fixed_elem,
-                metric_name,
-                active_nets,
-                threads=threads,
+            self.positions = run_ordered_classic(
+                self.r_mat, init_pos, self.inner_rect, self.bboxes, self.center_offsets,
+                self.p.B, fixed_elem, metric_name, active_nets, threads=threads,
             )
         else:
-            self.positions = algo.solve_ordered_updated(
-                self.c,
-                init_pos,
-                self.inner_rect,
-                self.bboxes,
-                self.center_offsets,
-                self.p.B,
-                self.p.C,
-                fixed_elem,
-                metric_name,
-                active_nets,
-                threads=threads,
+            self.positions = run_ordered_updated(
+                self.r_mat, init_pos, self.inner_rect, self.bboxes, self.center_offsets,
+                self.p.B, self.p.C, fixed_elem, metric_name, active_nets, threads=threads,
             )
 
         pair_duration = time.perf_counter() - pair_start
+        pair_w_euc = self._calc_total_wire(False)
+        pair_w_man = self._calc_total_wire(True)
 
-        pair_w_euc = self._calc_total_wire(Metric.EUCLIDEAN)
-        pair_w_man = self._calc_total_wire(Metric.MANHATTAN)
-
+        # 3. Локальная оптимизация
         if self.p.optimization_mode != OptimizationMode.NONE:
             opt_start = time.perf_counter()
             self._run_extra_optimization(fixed_elem)
             opt_duration = time.perf_counter() - opt_start
-            w_euc = self._calc_total_wire(Metric.EUCLIDEAN)
-            w_man = self._calc_total_wire(Metric.MANHATTAN)
+            w_euc = self._calc_total_wire(False)
+            w_man = self._calc_total_wire(True)
         else:
             opt_duration = 0.0
             w_euc = pair_w_euc
@@ -428,11 +511,12 @@ class PairwisePlacer:
             opt_duration,
             self.shifted_count,
             self.threads_used,
+            init_w_euc,
+            init_w_man,
         )
 
 
 def run_pairwise_placement(board, params):
-    snapshot = _BoardSnapshot(board)
-    before_euc, before_man = snapshot_center_wire_lengths(snapshot)
+    snapshot = BoardSnapshot(board)
     result = PairwisePlacer(snapshot, params).run()
-    return result, before_euc, before_man
+    return result, result.init_wire_euclidean, result.init_wire_manhattan

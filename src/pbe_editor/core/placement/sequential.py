@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from enum import Enum
 from multiprocessing import Pool
 
-from common.core.models_base import TextType
-from pbe_editor.core import sequential_algorithm as algo
-
-
-class Metric(Enum):
-    EUCLIDEAN = "euclidean"
-    MANHATTAN = "manhattan"
+from pbe_editor.core.placement.common import (
+    BoardSnapshot,
+    Metric,
+    OptimizationMode,
+    mst_length,
+    rotate_offset,
+)
 
 
 class DirectiveMode(Enum):
@@ -29,13 +29,6 @@ class JMethod(Enum):
     M_333 = "3.3.3"
     M_335 = "3.3.5"
     M_336 = "3.3.6"
-
-
-class OptimizationMode(Enum):
-    NONE = "none"
-    D_C = "c"
-    D_C2 = "c2"
-    D_C4 = "c4"
 
 
 @dataclass
@@ -69,127 +62,178 @@ class PlacementResult:
     opt_time_seconds: float = 0.0
 
 
+def calc_J_331(c_331, i, placed):
+    best = 0.0
+    for j in placed:
+        w = c_331[i][j]
+        if w > best:
+            best = w
+    return best
+
+
+def calc_J_333(c, i, placed):
+    s = 0.0
+    for j in placed:
+        s += c[i][j]
+    return s
+
+
+def calc_J_335(c, i, placed, unplaced):
+    placed_sum = 0.0
+    unplaced_sum = 0.0
+    ci = c[i]
+    for j in placed:
+        placed_sum += ci[j]
+    for j in unplaced:
+        if j != i:
+            unplaced_sum += ci[j]
+    return placed_sum - unplaced_sum
+
+
+def calc_J_336(c, i, placed, unplaced, n):
+    placed_sum = 0.0
+    total_sum = 0.0
+    ci = c[i]
+    for j in range(n):
+        if j == i:
+            continue
+        total_sum += ci[j]
+        if j in placed:
+            placed_sum += ci[j]
+    return (placed_sum / total_sum) if total_sum > 0 else 0.0
+
+
+def calc_J(c, c_331, j_method, i, placed, unplaced, n):
+    if j_method == JMethod.M_331:
+        return calc_J_331(c_331, i, placed)
+    if j_method == JMethod.M_333:
+        return calc_J_333(c, i, placed)
+    if j_method == JMethod.M_335:
+        return calc_J_335(c, i, placed, unplaced)
+    if j_method == JMethod.M_336:
+        return calc_J_336(c, i, placed, unplaced, n)
+    return 0.0
+
+
+def pick_next_element(c, c_331, j_method, unplaced, placed, n):
+    if not unplaced:
+        return None, 0.0
+    scores = {i: calc_J(c, c_331, j_method, i, placed, unplaced, n) for i in unplaced}
+    best_i = max(scores, key=lambda x: (scores[x], -x))
+    return best_i, scores[best_i]
+
+
+def pick_best_position(pi, placed_positions, metric):
+    gx, gy = pi
+    total = 0.0
+    if metric == "manhattan":
+        for jx, jy, w in placed_positions:
+            if w == 0:
+                continue
+            total += w * (abs(gx - jx) + abs(gy - jy))
+    else:
+        for jx, jy, w in placed_positions:
+            if w == 0:
+                continue
+            dx = gx - jx
+            dy = gy - jy
+            total += w * (dx * dx + dy * dy) ** 0.5
+    return total
+
+
+def choose_best_candidate(element_index, candidates, placed_positions, metric):
+    best_pos = None
+    best_f = float("inf")
+    for pi in candidates:
+        f = pick_best_position(pi, placed_positions, metric)
+        if f < best_f or (f == best_f and (best_pos is None or pi < best_pos)):
+            best_f = f
+            best_pos = pi
+    return best_pos, best_f
+
+
+def _is_power_net(name):
+    if not name:
+        return False
+    up = name.upper()
+    for prefix in ("GND", "VCC", "VDD", "VSS", "AGND", "DGND",
+                   "+5V", "+3V3", "+3.3V", "+12V", "-5V", "-12V"):
+        if up.startswith(prefix):
+            return True
+    return False
+
+
+def compute_omega(snapshot):
+    n = len(snapshot.modules)
+    if n <= 1:
+        return {}
+    nets_modules = {}
+    net_names = {}
+    for i, mod in enumerate(snapshot.modules):
+        for pad_net in mod['pad_nets'].values():
+            if pad_net.net_code > 0:
+                nets_modules.setdefault(pad_net.net_code, set()).add(i)
+                net_names[pad_net.net_code] = pad_net.net_name
+    omega = {}
+    for code, mods in nets_modules.items():
+        if _is_power_net(net_names.get(code, "")):
+            omega[code] = 0.3
+        else:
+            omega[code] = 1.0 - len(mods) / n
+    return omega
+
+
+def compute_connectivity_matrix(snapshot, lmbda=2):
+    n = len(snapshot.modules)
+    omega = compute_omega(snapshot)
+    nets_by_mod = [set() for _ in range(n)]
+    for i, mod in enumerate(snapshot.modules):
+        for pad_net in mod['pad_nets'].values():
+            if pad_net.net_code > 0:
+                nets_by_mod[i].add(pad_net.net_code)
+    net_sizes = {}
+    for nets in nets_by_mod:
+        for net in nets:
+            net_sizes[net] = net_sizes.get(net, 0) + 1
+    c = [[0.0] * n for _ in range(n)]
+    c_331 = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            common = nets_by_mod[i] & nets_by_mod[j]
+            if common:
+                c[i][j] = c[j][i] = float(len(common))
+                c_331[i][j] = c_331[j][i] = sum(
+                    ((net_sizes[code] + lmbda) / net_sizes[code]) * omega.get(code, 1.0)
+                    for code in common
+                )
+    return c, c_331
+
+
+def pick_directive_element(bboxes, c, mode, directive_position=None):
+    scores = []
+    for i in range(len(bboxes)):
+        if mode == "largest":
+            lb = bboxes[i]
+            score = (lb[2] - lb[0]) * (lb[3] - lb[1])
+        else:
+            score = sum(c[i])
+        scores.append((i, score))
+    scores.sort(key=lambda x: x[1], reverse=True)
+    return scores[0][0]
+
+
 def _J_task(args):
     c, c_331, jm, i, placed, unplaced, n = args
-    return i, algo.calc_J(c, c_331, jm, i, placed, unplaced, n)
+    return i, calc_J(c, c_331, jm, i, placed, unplaced, n)
 
 
 def _F_task(args):
     conn_row, candidates, offset, placed_positions, metric_name = args
     ox, oy = offset
     return [
-        (gx, gy, algo.pick_best_position((gx + ox, gy + oy), placed_positions, metric_name))
+        (gx, gy, pick_best_position((gx + ox, gy + oy), placed_positions, metric_name))
         for gx, gy in candidates
     ]
-
-
-def _arc_points(cx, cy, sx, sy, angle_deg, segments=16):
-    r = math.hypot(sx - cx, sy - cy)
-    if r < 1e-9:
-        return [(cx, cy), (sx, sy)]
-    a1 = math.atan2(sy - cy, sx - cx)
-    sweep = math.radians(angle_deg)
-    pts = []
-    for i in range(segments + 1):
-        t = i / segments
-        a = a1 + t * sweep
-        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    return pts
-
-
-def _rotate_offset(dx, dy, angle_deg):
-    if not angle_deg:
-        return (dx, dy)
-    rad = math.radians(angle_deg)
-    cos_a = math.cos(rad)
-    sin_a = math.sin(rad)
-    return (dx * cos_a - dy * sin_a, dx * sin_a + dy * cos_a)
-
-
-def _get_local_bbox(module):
-    fp = module.footprint
-    xs, ys = [], []
-    for pad in fp.pads:
-        xs.extend([pad.x - pad.width / 2, pad.x + pad.width / 2])
-        ys.extend([pad.y - pad.height / 2, pad.y + pad.height / 2])
-    for line in fp.lines:
-        xs.extend([line.x, line.x2])
-        ys.extend([line.y, line.y2])
-    for circle in fp.circles:
-        xs.extend([circle.x - circle.radius, circle.x + circle.radius])
-        ys.extend([circle.y - circle.radius, circle.y + circle.radius])
-    for arc in fp.arcs:
-        for px, py in _arc_points(arc.x, arc.y, arc.sx, arc.sy, arc.angle, 16):
-            xs.append(px)
-            ys.append(py)
-    for text in fp.texts:
-        if getattr(text, 'text_type', None) in (TextType.REFERENCE, TextType.VALUE, 0):
-            continue
-        xs.append(text.x)
-        ys.append(text.y)
-    if not xs:
-        return (-1.0, -1.0, 1.0, 1.0)
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
-def _mst_length(points, metric):
-    n = len(points)
-    if n < 2:
-        return 0.0
-    in_tree = [False] * n
-    min_d = [float('inf')] * n
-    min_d[0] = 0.0
-    total = 0.0
-    for _ in range(n):
-        best, best_d = -1, float('inf')
-        for i in range(n):
-            if not in_tree[i] and min_d[i] < best_d:
-                best_d, best = min_d[i], i
-        if best == -1:
-            break
-        in_tree[best] = True
-        total += best_d
-        bx, by = points[best]
-        for i in range(n):
-            if in_tree[i]:
-                continue
-            ix, iy = points[i]
-            d = abs(ix - bx) + abs(iy - by) if metric == Metric.MANHATTAN else math.hypot(ix - bx, iy - by)
-            if d < min_d[i]:
-                min_d[i] = d
-    return total
-
-
-def _get_board_edge_rect(board):
-    xs, ys = [], []
-    for line in board.lines:
-        if line.layer == "Edge.Cuts":
-            xs.extend([line.x1, line.x2])
-            ys.extend([line.y1, line.y2])
-    if not xs:
-        raise ValueError("На плате отсутствует контур Edge.Cuts. Нарисуйте границы платы.")
-    if max(xs) - min(xs) <= 0 or max(ys) - min(ys) <= 0:
-        raise ValueError("Границы платы нулевого размера.")
-    return (min(xs), min(ys), max(xs), max(ys))
-
-
-class _BoardSnapshot:
-    def __init__(self, board):
-        self.edge_rect = _get_board_edge_rect(board)
-        self.modules = []
-        for m in board.modules:
-            bbox = _get_local_bbox(m)
-            self.modules.append({
-                'uid': m.uid,
-                'reference': m.reference,
-                'x': m.x,
-                'y': m.y,
-                'angle': m.angle,
-                'pad_nets': dict(m.pad_nets),
-                'pads': {pad.number: (pad.x, pad.y) for pad in m.footprint.pads},
-                'bbox': bbox,
-                'center_offset': ((bbox[0] + bbox[2]) / 2.0, (bbox[1] + bbox[3]) / 2.0),
-            })
 
 
 class SequentialPlacer:
@@ -199,9 +243,12 @@ class SequentialPlacer:
         self.n = len(snapshot.modules)
 
         self.edge_rect = snapshot.edge_rect
-        self.inner_rect = (self.edge_rect[0] + params.A, self.edge_rect[1] + params.A,
-                           self.edge_rect[2] - params.A, self.edge_rect[3] - params.A)
-
+        self.inner_rect = (
+            self.edge_rect[0] + params.A,
+            self.edge_rect[1] + params.A,
+            self.edge_rect[2] - params.A,
+            self.edge_rect[3] - params.A,
+        )
         if self.inner_rect[0] >= self.inner_rect[2] or self.inner_rect[1] >= self.inner_rect[3]:
             raise ValueError("Параметр A слишком велик для данной платы.")
 
@@ -211,24 +258,17 @@ class SequentialPlacer:
         self.placed = set()
         self.unplaced = set(range(self.n))
 
-        self.c, self.c_331 = algo.compute_connectivity_matrix(snapshot)
-
-        area = (self.inner_rect[2] - self.inner_rect[0]) * (self.inner_rect[3] - self.inner_rect[1])
-        cell_count = max(1.0, area / (params.C * params.C))
-        self._work_estimate = cell_count * self.n * self.n
+        self.c, self.c_331 = compute_connectivity_matrix(snapshot)
 
         self._pool = None
         self.threads_used = 1
-        if params.threads > 1 and self._parallel_worthwhile():
+        if params.threads > 1:
             try:
                 self._pool = Pool(processes=params.threads)
                 self.threads_used = params.threads
             except Exception:
                 self._pool = None
                 self.threads_used = 1
-
-    def _parallel_worthwhile(self):
-        return self._work_estimate >= 5_000_000
 
     def _shutdown_pool(self):
         if self._pool is not None:
@@ -238,7 +278,7 @@ class SequentialPlacer:
 
     def _pick_directive(self):
         mode = "largest" if self.p.directive_mode == DirectiveMode.LARGEST else "most_connected"
-        return algo.pick_directive_element(self.bboxes, self.c, mode, self.p.directive_position.value)
+        return pick_directive_element(self.bboxes, self.c, mode, self.p.directive_position.value)
 
     def _get_directive_pos(self, i):
         lb = self.bboxes[i]
@@ -246,14 +286,9 @@ class SequentialPlacer:
             cx = (self.edge_rect[0] + self.edge_rect[2]) / 2.0
             cy = (self.edge_rect[1] + self.edge_rect[3]) / 2.0
             return (cx - (lb[0] + lb[2]) / 2, cy - (lb[1] + lb[3]) / 2)
-        elif self.p.directive_position == DirectivePosition.TOP_LEFT:
-            ix = self.inner_rect[0]
-            iy = self.inner_rect[1]
-            return (ix - lb[0], iy - lb[1])
-        else:
-            ix = self.inner_rect[0]
-            iy = self.inner_rect[3]
-            return (ix - lb[0], iy - lb[3])
+        if self.p.directive_position == DirectivePosition.TOP_LEFT:
+            return (self.inner_rect[0] - lb[0], self.inner_rect[1] - lb[1])
+        return (self.inner_rect[0] - lb[0], self.inner_rect[3] - lb[3])
 
     def _snap_to_grid(self, i, gx, gy):
         lb = self.bboxes[i]
@@ -315,13 +350,11 @@ class SequentialPlacer:
         if not items:
             return {}
         jm = self.p.j_method.value
-        if self._pool is None or len(items) < 4:
-            return {i: algo.calc_J(self.c, self.c_331, jm, i, self.placed, self.unplaced, self.n)
-                    for i in items}
+        if self._pool is None:
+            return {i: calc_J(self.c, self.c_331, jm, i, self.placed, self.unplaced, self.n) for i in items}
         jobs = [(self.c, self.c_331, jm, i, self.placed, self.unplaced, self.n) for i in items]
-        chunk = max(1, len(jobs) // (self.p.threads * 4))
-        results = self._pool.map(_J_task, jobs, chunksize=chunk)
-        return dict(results)
+        chunk = max(1, len(jobs) // (self.threads_used * 4))
+        return dict(self._pool.map(_J_task, jobs, chunksize=chunk))
 
     def _compute_F_scores(self, best_i, cands):
         if not cands:
@@ -332,19 +365,17 @@ class SequentialPlacer:
         metric_name = "manhattan" if self.p.metric == Metric.MANHATTAN else "euclidean"
         offset = self.center_offsets[best_i]
         ox, oy = offset
-        work = len(cands) * max(1, len(placed_positions))
-        if self._pool is None or work < 2000:
+        if self._pool is None:
             return [
-                ((gx, gy), algo.pick_best_position((gx + ox, gy + oy), placed_positions, metric_name))
+                ((gx, gy), pick_best_position((gx + ox, gy + oy), placed_positions, metric_name))
                 for gx, gy in cands
             ]
-        n_chunks = self.p.threads * 4
+        n_chunks = self.threads_used * 4
         chunk_size = max(1, (len(cands) + n_chunks - 1) // n_chunks)
         chunks = [cands[k:k + chunk_size] for k in range(0, len(cands), chunk_size)]
         jobs = [(conn_row, ch, offset, placed_positions, metric_name) for ch in chunks]
-        results = self._pool.map(_F_task, jobs, chunksize=1)
         out = []
-        for ch in results:
+        for ch in self._pool.map(_F_task, jobs, chunksize=1):
             for gx, gy, v in ch:
                 out.append(((gx, gy), v))
         return out
@@ -355,15 +386,15 @@ class SequentialPlacer:
         if i in self.positions:
             gx, gy = self.positions[i]
             return (gx + lx, gy + ly)
-        rx, ry = _rotate_offset(lx, ly, mod.get('angle', 0.0))
+        rx, ry = rotate_offset(lx, ly, mod.get('angle', 0.0))
         return (mod['x'] + rx, mod['y'] + ry)
 
-    def _calc_total_wire(self, metric):
+    def _calc_total_wire(self, is_manhattan: bool):
         total = 0.0
         for pins in self._get_net_pins().values():
             if len(pins) >= 2:
                 pts = [self._get_pad_abs(i, pad_num) for _, pad_num, i in pins]
-                total += _mst_length(pts, metric)
+                total += mst_length(pts, is_manhattan)
         return total
 
     def _get_net_pins(self):
@@ -371,9 +402,7 @@ class SequentialPlacer:
         for i, mod in enumerate(self.snap.modules):
             pads = mod['pads']
             for pad_num, pad_net in mod['pad_nets'].items():
-                if pad_net.net_code <= 0 or not pad_net.net_name:
-                    continue
-                if pad_num not in pads:
+                if pad_net.net_code <= 0 or not pad_net.net_name or pad_num not in pads:
                     continue
                 nets.setdefault(pad_net.net_code, []).append((mod['reference'], pad_num, i))
         for code in nets:
@@ -398,11 +427,12 @@ class SequentialPlacer:
         if not active_nets:
             return
 
+        is_man = (self.p.metric == Metric.MANHATTAN)
         mod_nets = [[] for _ in range(self.n)]
         net_lengths = {}
         for code, pins in active_nets.items():
             pts = [self._get_pad_abs(m_idx, pad_num) for _, pad_num, m_idx in pins]
-            net_lengths[code] = _mst_length(pts, self.p.metric)
+            net_lengths[code] = mst_length(pts, is_man)
             seen = set()
             for _, _, m_idx in pins:
                 if m_idx not in seen:
@@ -418,7 +448,6 @@ class SequentialPlacer:
                     continue
                 cur_x, cur_y = self.positions[i]
                 cur_sub = sum(net_lengths[code] for code in incident)
-
                 for dx, dy in directions:
                     while True:
                         nx = round((cur_x + dx) / d) * d
@@ -431,7 +460,7 @@ class SequentialPlacer:
                         cand_sub = 0.0
                         for code in incident:
                             pts = [self._get_pad_abs(m_idx, pad_num) for _, pad_num, m_idx in active_nets[code]]
-                            nl = _mst_length(pts, self.p.metric)
+                            nl = mst_length(pts, is_man)
                             cand_lens[code] = nl
                             cand_sub += nl
                         if cand_sub < cur_sub - 1e-9:
@@ -443,7 +472,6 @@ class SequentialPlacer:
                         else:
                             self.positions[i] = (cur_x, cur_y)
                             break
-
             if not improved:
                 break
 
@@ -469,30 +497,26 @@ class SequentialPlacer:
             while self.unplaced:
                 j_scores = self._compute_J_scores()
                 best_i = max(j_scores, key=lambda x: (j_scores[x], -x))
-
                 cands = self._get_candidates(best_i)
                 if not cands:
                     ref = self.snap.modules[best_i]['reference']
                     raise RuntimeError(f"Корпус {ref} не помещается на плату с заданными зазорами.")
-
                 f_scores = self._compute_F_scores(best_i, cands)
                 best_pos = min(f_scores, key=lambda x: (x[1], x[0][1], x[0][0]))[0]
-
                 self.positions[best_i] = best_pos
                 self.placed.add(best_i)
                 self.unplaced.discard(best_i)
 
             seq_duration = time.perf_counter() - seq_start
-
-            seq_w_euc = self._calc_total_wire(Metric.EUCLIDEAN)
-            seq_w_man = self._calc_total_wire(Metric.MANHATTAN)
+            seq_w_euc = self._calc_total_wire(False)
+            seq_w_man = self._calc_total_wire(True)
 
             if self.p.optimization_mode != OptimizationMode.NONE:
                 opt_start = time.perf_counter()
                 self._run_extra_optimization()
                 opt_duration = time.perf_counter() - opt_start
-                w_euc = self._calc_total_wire(Metric.EUCLIDEAN)
-                w_man = self._calc_total_wire(Metric.MANHATTAN)
+                w_euc = self._calc_total_wire(False)
+                w_man = self._calc_total_wire(True)
             else:
                 opt_duration = 0.0
                 w_euc = seq_w_euc
@@ -502,7 +526,6 @@ class SequentialPlacer:
 
         total_duration = seq_duration + opt_duration
         conn_count = sum(len(v) - 1 for v in self._get_net_pins().values() if len(v) >= 2)
-
         return PlacementResult(
             self.positions, total_duration, self.n, conn_count, w_euc, w_man,
             self.snap.modules[idx]['reference'], self.threads_used,
@@ -518,14 +541,12 @@ def _snapshot_wire_lengths(snapshot):
     placer.positions = {}
     placer.placed = set()
     placer.unplaced = set(range(placer.n))
-    return placer._calc_total_wire(Metric.EUCLIDEAN), placer._calc_total_wire(Metric.MANHATTAN)
+    return placer._calc_total_wire(False), placer._calc_total_wire(True)
 
 
 def run_auto_placement(board, params, threads=1):
-    snapshot = _BoardSnapshot(board)
+    snapshot = BoardSnapshot(board)
     before_euc, before_man = _snapshot_wire_lengths(snapshot)
-
     params.threads = threads
     result = SequentialPlacer(snapshot, params).run()
-
     return result, before_euc, before_man

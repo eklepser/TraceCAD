@@ -12,17 +12,14 @@ SRC_DIR = ROOT_DIR / "src"
 if SRC_DIR.exists() and str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from pbe_editor.core.autoplacer import (  # noqa: E402
+from pbe_editor.core.placement import (  
+    BoardSnapshot as _BoardSnapshot,
     Metric,
     OptimizationMode,
-    _BoardSnapshot,
-)
-from pbe_editor.core.pairwise_placer import (  # noqa: E402
     PairwiseAlgoVersion,
     PairwiseDirectiveMode,
     PairwiseParams,
     PairwisePlacer,
-    snapshot_center_wire_lengths,
 )
 
 
@@ -140,7 +137,9 @@ def _format_table(title: str, rows: list[list[str]]) -> str:
 def _benchmark_single_board(brd_path: Path, board_idx: int, total_boards: int) -> str:
     board = _load_board_readonly(brd_path)
     snapshot = _BoardSnapshot(board)
-    init_euc, init_man = snapshot_center_wire_lengths(snapshot)
+    base_res = PairwisePlacer(snapshot, PairwiseParams(A=2.0, B=2.0, C=1.25)).run()
+    init_euc = base_res.init_wire_euclidean
+    init_man = base_res.init_wire_manhattan
 
     versions = [
         ("Таблица 1 — Матричный классический", PairwiseAlgoVersion.MATRIX_CLASSIC),

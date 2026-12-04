@@ -13,8 +13,9 @@ from PySide6.QtWidgets import (
 from constants import Styles
 from common.ui.dialogs.headerless_dialog import HeaderlessDialog
 from common.ui.qss import inline_combo_qss
-from pbe_editor.core.autoplacer import Metric, OptimizationMode
-from pbe_editor.core.pairwise_placer import (
+from pbe_editor.core.placement import (
+    Metric,
+    OptimizationMode,
     PairwiseParams,
     PairwiseAlgoVersion,
     PairwiseDirectiveMode,

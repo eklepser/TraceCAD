@@ -11,8 +11,11 @@ from PySide6.QtWidgets import (
 from constants import Styles
 from common.ui.dialogs.headerless_dialog import HeaderlessDialog
 from common.ui.qss import TABLE_QSS
-from pbe_editor.core.autoplacer import OptimizationMode
-from pbe_editor.core.pairwise_placer import PairwiseAlgoVersion, PairwiseDirectiveMode
+from pbe_editor.core.placement import (
+    OptimizationMode,
+    PairwiseAlgoVersion,
+    PairwiseDirectiveMode,
+)
 
 
 VERSION_LABELS = {

@@ -1,7 +1,7 @@
 from PySide6.QtWidgets import QMessageBox
 from pbe_editor.ui.dialogs.pairwise_dialog import PairwiseDialog
 from pbe_editor.ui.dialogs.pairwise_result_dialog import PairwiseResultDialog
-from pbe_editor.core.pairwise_placer import PairwiseParams, run_pairwise_placement
+from pbe_editor.core.placement import PairwiseParams, run_pairwise_placement
 
 
 class PairwiseCommandsMixin:
